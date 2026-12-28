@@ -39,11 +39,19 @@ export default async function relay(request) {
     );
     if (res.ok) {
       const { iceServers } = await res.json();
-      if (Array.isArray(iceServers))
+      if (Array.isArray(iceServers)) {
+        const tuned = iceServers.map((s) => {
+          if (!s.credential || !Array.isArray(s.urls)) return s;
+          const preferred = s.urls.filter(
+            (u) => u.includes("transport=udp") || u.startsWith("turns:"),
+          );
+          return preferred.length ? { ...s, urls: preferred } : s;
+        });
         return Response.json(
-          { iceServers },
+          { iceServers: tuned },
           { headers: { "Cache-Control": "no-store" } },
         );
+      }
     }
   } catch {}
   return new Response(null, { status: 502 });

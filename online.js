@@ -89,7 +89,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     view({ io, peer: remote });
     if (!nearby && node && activeCode && check) {
       if (!host) {
-        for (let lane = 1; lane <= 3; lane++) {
+        for (let lane = 1; lane <= 7; lane++) {
           const c = node.connect(prefix + activeCode, {
             serialization: "raw",
             reliable: true,
@@ -104,7 +104,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       const p = node;
       laneTimer = setTimeout(() => {
         if (node === p) p.disconnect();
-      }, 8000);
+      }, 10000);
     } else {
       node?.disconnect();
     }
@@ -220,7 +220,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
         c.serialization === "raw" &&
         c.metadata?.lane > 0 &&
         c.metadata?.check === check &&
-        extra.length < 3
+        extra.length < 7
       ) {
         extra.push(c);
         c.on("open", () => {

@@ -3,7 +3,7 @@ export const bytes = (n) => {
   return `${+(n / 1024 ** i).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
 const HEADER = 12;
-const CHUNK_SIZE = 16384;
+const CHUNK_SIZE = 32768;
 const READ_BLOCK = 4194304;
 const WINDOW_SIZE = 33554432;
 const MAX_BUFFERED = 1048576;
