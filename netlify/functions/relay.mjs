@@ -8,22 +8,21 @@ export default async function relay(request) {
   } = process.env;
   if (request.method !== "POST") return new Response(null, { status: 405 });
   if (!id || !token) return new Response(null, { status: 503 });
+  const reqOrigin = new URL(request.url).origin;
+  const origin = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (
+    (origin && origin !== reqOrigin) ||
+    (fetchSite && fetchSite !== "same-origin")
+  ) {
+    return new Response(null, { status: 403 });
+  }
   if (access) {
-    if (access.length < 20) return new Response(null, { status: 503 });
+    if (access.length < 6) return new Response(null, { status: 503 });
     const actual = Buffer.from(request.headers.get("authorization") || "");
     const expected = Buffer.from(`Bearer ${access}`);
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
       return new Response(null, { status: 403 });
-  } else {
-    const reqOrigin = new URL(request.url).origin;
-    const origin = request.headers.get("origin");
-    const fetchSite = request.headers.get("sec-fetch-site");
-    if (
-      (origin && origin !== reqOrigin) ||
-      (fetchSite && fetchSite !== "same-origin")
-    ) {
-      return new Response(null, { status: 403 });
-    }
   }
   try {
     const res = await fetch(

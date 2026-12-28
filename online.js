@@ -7,13 +7,26 @@ const DEFAULT_STUN = [
 ];
 let relayConfig;
 let relayPromise;
+export function clearRelay() {
+  relayConfig = null;
+  try {
+    sessionStorage.removeItem("worldAccess");
+  } catch {}
+}
 export async function enableRelay(access) {
-  const headers = access ? { Authorization: `Bearer ${access}` } : {};
+  const code = (access || "").trim();
+  const headers = code ? { Authorization: `Bearer ${code}` } : {};
   const res = await fetch("/.netlify/functions/relay", {
     method: "POST",
     headers,
-    signal: AbortSignal.timeout(access ? 10000 : 4000),
+    signal: AbortSignal.timeout(code ? 10000 : 4000),
   });
+  if (res.status === 403) {
+    clearRelay();
+    const err = Error("Access code required.");
+    err.locked = true;
+    throw err;
+  }
   if (!res.ok) throw Error();
   const { iceServers } = await res.json();
   if (!iceServers?.some((s) => s.credential)) throw Error();
@@ -21,18 +34,33 @@ export async function enableRelay(access) {
     iceServers: [...DEFAULT_STUN, ...iceServers],
     expires: Date.now() + 14340000,
   };
+  if (code) {
+    try {
+      sessionStorage.setItem("worldAccess", code);
+    } catch {}
+  }
+  return "ok";
 }
-async function ensureRelay() {
-  if (relayConfig?.expires > Date.now()) return relayConfig.iceServers;
-  if (location.protocol !== "https:") return DEFAULT_STUN;
+export async function checkRelay() {
+  if (relayConfig?.expires > Date.now()) return "ok";
+  if (location.protocol !== "https:") return "none";
+  let saved = "";
+  try {
+    saved = sessionStorage.getItem("worldAccess") || "";
+  } catch {}
   if (!relayPromise) {
-    relayPromise = enableRelay()
-      .catch(() => {})
+    relayPromise = enableRelay(saved)
+      .then(() => "ok")
+      .catch((e) => (e?.locked ? "locked" : "none"))
       .finally(() => {
         relayPromise = null;
       });
   }
-  await relayPromise;
+  return await relayPromise;
+}
+async function ensureRelay() {
+  const status = await checkRelay();
+  if (status === "locked") return "locked";
   return relayConfig?.expires > Date.now()
     ? relayConfig.iceServers
     : DEFAULT_STUN;
@@ -122,6 +150,11 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     limit(20000, "Pairing service unavailable. Check your internet and retry.");
     const iceServers = nearby ? [] : await ensureRelay();
     if (myGen !== gen) return;
+    if (iceServers === "locked") {
+      clearTimeout(timer);
+      view({ modal: "unlock", next: target ? { join: target } : { pair: true } });
+      return;
+    }
     if (Date.now() >= expires)
       return stop("Invitation expired. Create a new code.");
     const p = (node = new Peer(

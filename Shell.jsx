@@ -31,12 +31,13 @@ import {
   Download,
   Wifi,
   Globe,
+  Lock,
 } from "lucide-react";
 import QR from "qrcode";
 import { connect, local, hosted, initialMode } from "./connect";
 import { bytes } from "./transfer";
 import { Sky } from "./Sky";
-import { enableRelay } from "./online";
+import { enableRelay, checkRelay, clearRelay } from "./online";
 
 function Modal({ title, close, children }) {
   const ref = useRef();
@@ -172,6 +173,7 @@ function Transfer({ t, io, receive }) {
 }
 function App() {
   const [relay, setRelay] = useState("");
+  const [relayState, setRelayState] = useState("");
   const [mode, setMode] = useState(initialMode);
   const world = mode === "world",
     cloud = world || !local;
@@ -213,12 +215,30 @@ function App() {
     if (code) QR.toDataURL(link, { width: 360, margin: 3 }).then(setQR);
     else setQR("");
   }, [link, code]);
+  useEffect(() => {
+    if (world && hosted) checkRelay().then(setRelayState);
+  }, [world]);
   const show = (modal) => view((s) => ({ ...s, modal }));
   const close = () =>
     ["invite", "request", "waiting", "connecting"].includes(modal)
       ? api.leave()
       : show(null);
-  const pair = () => api?.send("invite");
+  const pair = async () => {
+    if (world && hosted) {
+      const s = await checkRelay();
+      setRelayState(s);
+      if (s === "locked") return view({ modal: "unlock", next: { pair: true } });
+    }
+    api?.send("invite");
+  };
+  const openJoin = async () => {
+    if (world && hosted) {
+      const s = await checkRelay();
+      setRelayState(s);
+      if (s === "locked") return view({ modal: "unlock", next: { openJoin: true } });
+    }
+    show("join");
+  };
   const copy = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -322,15 +342,25 @@ function App() {
             <Pencil />
           </button>
           <small className="status">
-            {world ? <Globe /> : <Wifi />}
-            {cloud ? "Internet pairing" : "Ready to pair"}
+            {world && relayState === "locked" ? (
+              <Lock />
+            ) : world ? (
+              <Globe />
+            ) : (
+              <Wifi />
+            )}
+            {world && relayState === "locked"
+              ? "Access code required"
+              : cloud
+                ? "Internet pairing"
+                : "Ready to pair"}
           </small>
           <nav className="actions">
             <button className="primary" onClick={pair}>
               <QrCode />
               Pair device
             </button>
-            <button className="secondary" onClick={() => show("join")}>
+            <button className="secondary" onClick={openJoin}>
               <Keyboard />
               Enter code
             </button>
@@ -404,6 +434,7 @@ function App() {
             {
               invite: "Pair a device",
               join: "Enter code",
+              unlock: "Worldwide access",
               waiting: "Waiting for approval",
               request: "Pairing request",
               connecting: "Connecting…",
@@ -465,6 +496,41 @@ function App() {
                 <p>No private network found. Connect to Wi-Fi and reload.</p>
               )}
             </>
+          )}
+          {modal === "unlock" && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const field = e.target.elements.access;
+                setRelay("Checking…");
+                try {
+                  await enableRelay(field.value);
+                  field.value = "";
+                  setRelay("");
+                  setRelayState("ok");
+                  const next = state.next;
+                  show(null);
+                  if (next?.pair) api?.send("invite");
+                  else if (next?.join) api?.join(next.join);
+                  else if (next?.openJoin) show("join");
+                } catch {
+                  setRelay("Wrong access code. Try again.");
+                }
+              }}
+            >
+              <p>Enter the private access code to use Worldwide mode.</p>
+              <input
+                autoFocus
+                required
+                name="access"
+                type="password"
+                autoComplete="off"
+                placeholder="Access code"
+                aria-label="Worldwide access code"
+              />
+              <button className="primary">Unlock Worldwide</button>
+              {relay && <small role="status">{relay}</small>}
+            </form>
           )}
           {modal === "join" && (
             <form
@@ -543,37 +609,18 @@ function App() {
                 encrypted traffic via PeerJS or a configured Cloudflare relay.
                 These services can see connection metadata such as IP addresses.
               </p>
-              {world && hosted && (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    const field = e.target.elements.access;
-                    setRelay("Checking…");
-                    try {
-                      await enableRelay(field.value);
-                      field.value = "";
-                      setRelay(
-                        "Cloudflare enabled in this tab for up to 4 hours. Pair again.",
-                      );
-                    } catch {
-                      setRelay(
-                        "Check the access password and Netlify Function settings.",
-                      );
-                    }
+              {world && hosted && relayState === "ok" && (
+                <button
+                  onClick={() => {
+                    clearRelay();
+                    setRelayState("locked");
+                    notify("Worldwide locked in this tab.");
+                    close();
                   }}
                 >
-                  <label>
-                    Optional private relay password
-                    <input
-                      name="access"
-                      type="password"
-                      required
-                      autoComplete="off"
-                    />
-                  </label>
-                  <button className="primary">Enable Cloudflare relay</button>
-                  <small role="status">{relay}</small>
-                </form>
+                  <Lock />
+                  Lock Worldwide in this tab
+                </button>
               )}
               <p>
                 If a network blocks direct WebRTC, try another connection. Above
