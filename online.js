@@ -148,11 +148,17 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       return stop("Invitation expired. Create a new code.");
     view({ modal: "connecting", retry: attempt > 0 });
     limit(20000, "Pairing service unavailable. Check your internet and retry.");
-    const iceServers = nearby ? [] : await ensureRelay();
+    const iceServers = nearby
+      ? []
+      : host
+        ? await ensureRelay()
+        : relayConfig?.expires > Date.now()
+          ? relayConfig.iceServers
+          : DEFAULT_STUN;
     if (myGen !== gen) return;
     if (iceServers === "locked") {
       clearTimeout(timer);
-      view({ modal: "unlock", next: target ? { join: target } : { pair: true } });
+      view({ modal: "unlock", next: { pair: true } });
       return;
     }
     if (Date.now() >= expires)

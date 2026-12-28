@@ -231,14 +231,7 @@ function App() {
     }
     api?.send("invite");
   };
-  const openJoin = async () => {
-    if (world && hosted) {
-      const s = await checkRelay();
-      setRelayState(s);
-      if (s === "locked") return view({ modal: "unlock", next: { openJoin: true } });
-    }
-    show("join");
-  };
+  const openJoin = () => show("join");
   const copy = async (text) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -350,7 +343,7 @@ function App() {
               <Wifi />
             )}
             {world && relayState === "locked"
-              ? "Access code required"
+              ? "Code required to host • Ready to join"
               : cloud
                 ? "Internet pairing"
                 : "Ready to pair"}
@@ -518,7 +511,10 @@ function App() {
                 }
               }}
             >
-              <p>Enter the private access code to use Worldwide mode.</p>
+              <p>
+                Enter your private access code to host a Worldwide session. The
+                other person only needs the 6-digit pairing code.
+              </p>
               <input
                 autoFocus
                 required
