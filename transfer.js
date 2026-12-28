@@ -2,21 +2,24 @@ export const bytes = (n) => {
   const i = Math.min(4, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)));
   return `${+(n / 1024 ** i).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
+const HEADER = 12;
 const CHUNK_SIZE = 16384;
-const READ_BLOCK = 2097152;
-const WINDOW_SIZE = 16777216;
+const READ_BLOCK = 4194304;
+const WINDOW_SIZE = 33554432;
 const MAX_BUFFERED = 1048576;
 const LOW_BUFFERED = 262144;
 const ACK_STEP = 1048576;
 const WRITE_BATCH = 4194304;
 
 export function transfers(channel, update, log, notify) {
+  const lanes = [];
   let outgoing,
     incoming,
     queue = [],
     dead = false,
     serial = 0,
-    wakeLock = null;
+    wakeLock = null,
+    rr = 0;
 
   async function syncWakeLock() {
     const active = Boolean(!dead && (outgoing || incoming));
@@ -66,6 +69,7 @@ export function transfers(channel, update, log, notify) {
   function stopOut(message) {
     if (!outgoing) return;
     if (message) notify(message);
+    outgoing.buf = null;
     outgoing = null;
     refresh();
     next();
@@ -74,6 +78,7 @@ export function transfers(channel, update, log, notify) {
     if (!incoming) return;
     incoming.batch = [];
     incoming.batchBytes = 0;
+    incoming.reorder?.clear();
     incoming.writer?.abort().catch(() => {});
     send("reject", { id: incoming.id });
     incoming = null;
@@ -85,6 +90,17 @@ export function transfers(channel, update, log, notify) {
     t.batch = [];
     t.batchBytes = 0;
     await t.writer.write(blob);
+  }
+  function pickLane() {
+    const n = lanes.length;
+    for (let i = 0; i < n; i++) {
+      const c = lanes[(rr + i) % n];
+      if (c.readyState === "open" && c.bufferedAmount < MAX_BUFFERED) {
+        rr = (rr + i + 1) % n;
+        return c;
+      }
+    }
+    return null;
   }
   async function pump(t) {
     if (t.status !== "Sending") return;
@@ -99,9 +115,9 @@ export function transfers(channel, update, log, notify) {
         outgoing === t &&
         t.status === "Sending" &&
         t.sent - t.done < WINDOW_SIZE &&
-        channel.bufferedAmount < MAX_BUFFERED &&
         t.sent < t.size
       ) {
+        if (!pickLane()) break;
         if (!t.buf || t.bufPos >= t.buf.byteLength) {
           t.buf = await t.file
             .slice(t.sent, Math.min(t.size, t.sent + READ_BLOCK))
@@ -114,13 +130,19 @@ export function transfers(channel, update, log, notify) {
           outgoing === t &&
           t.status === "Sending" &&
           t.bufPos < t.buf.byteLength &&
-          t.sent - t.done < WINDOW_SIZE &&
-          channel.bufferedAmount < MAX_BUFFERED
+          t.sent - t.done < WINDOW_SIZE
         ) {
-          const end = Math.min(t.bufPos + CHUNK_SIZE, t.buf.byteLength);
-          channel.send(new Uint8Array(t.buf, t.bufPos, end - t.bufPos));
-          t.sent += end - t.bufPos;
-          t.bufPos = end;
+          const lane = pickLane();
+          if (!lane) break;
+          const len = Math.min(CHUNK_SIZE, t.buf.byteLength - t.bufPos);
+          const frame = new Uint8Array(HEADER + len);
+          const view = new DataView(frame.buffer);
+          view.setUint32(0, t.id);
+          view.setFloat64(4, t.sent);
+          frame.set(new Uint8Array(t.buf, t.bufPos, len), HEADER);
+          lane.send(frame);
+          t.sent += len;
+          t.bufPos += len;
         }
       }
       if (!dead && outgoing === t && t.sent === t.size && !t.ended) {
@@ -164,6 +186,7 @@ export function transfers(channel, update, log, notify) {
         t.writer = await h.createWritable({ keepExistingData: true });
         await t.writer.seek(existing.size);
         t.done = existing.size;
+        t.nextOffset = existing.size;
         t.resumed = existing.size;
         t.lastAck = existing.size;
       } else if (disk) {
@@ -183,26 +206,58 @@ export function transfers(channel, update, log, notify) {
       notify("Choose a writable destination to receive this file.");
     }
   }
+  async function finishIncoming(t) {
+    if (!t || t.status !== "Receiving" || !t.ended || t.nextOffset !== t.size)
+      return;
+    if (t.writer) {
+      await flushWriter(t);
+      await t.writer.close();
+    }
+    if (dead || incoming !== t) return;
+    const url = t.writer
+      ? null
+      : URL.createObjectURL(
+          new Blob(t.parts, { type: "application/octet-stream" }),
+        );
+    log({ dir: "Received", name: t.name, size: t.size, url });
+    send("complete", { id: t.id });
+    incoming = null;
+    refresh();
+  }
   async function receive(data) {
     if (dead) return;
     const t = incoming,
       o = outgoing;
     if (typeof data !== "string") {
       if (!t || t.status !== "Receiving") return;
-      if (t.done + data.byteLength > t.size) throw Error();
-      if (t.writer) {
-        t.batch.push(data);
-        t.batchBytes += data.byteLength;
-        if (t.batchBytes >= WRITE_BATCH) await flushWriter(t);
-      } else {
-        t.parts.push(data);
+      if (data.byteLength < HEADER) throw Error();
+      const view = new DataView(data);
+      const id = view.getUint32(0);
+      const offset = view.getFloat64(4);
+      if (id !== t.id) return;
+      const chunk = new Uint8Array(data, HEADER);
+      if (offset < t.nextOffset || offset + chunk.byteLength > t.size)
+        throw Error();
+      t.reorder.set(offset, chunk);
+      while (t.reorder.has(t.nextOffset)) {
+        const nextChunk = t.reorder.get(t.nextOffset);
+        t.reorder.delete(t.nextOffset);
+        if (t.writer) {
+          t.batch.push(nextChunk);
+          t.batchBytes += nextChunk.byteLength;
+          if (t.batchBytes >= WRITE_BATCH) await flushWriter(t);
+        } else {
+          t.parts.push(nextChunk);
+        }
+        t.nextOffset += nextChunk.byteLength;
       }
-      t.done += data.byteLength;
+      t.done = t.nextOffset;
       if (t.done - t.lastAck >= ACK_STEP || t.done === t.size) {
         t.lastAck = t.done;
         send("ack", { id: t.id, done: t.done });
         refresh();
       }
+      await finishIncoming(t);
       return;
     }
     const m = JSON.parse(data);
@@ -220,33 +275,23 @@ export function transfers(channel, update, log, notify) {
         size: m.size,
         name: m.name.slice(0, 1000),
         done: 0,
+        nextOffset: 0,
         resumed: 0,
         lastAck: 0,
+        ended: false,
         status: "Incoming file",
         parts: [],
         batch: [],
         batchBytes: 0,
+        reorder: new Map(),
       };
       refresh();
     }
     if (t && m.id === t.id) {
       if (m.type === "cancel") stopIn();
       if (m.type === "end" && t.status === "Receiving") {
-        if (t.done !== t.size) throw Error();
-        if (t.writer) {
-          await flushWriter(t);
-          await t.writer.close();
-        }
-        if (dead || incoming !== t) return;
-        const url = t.writer
-          ? null
-          : URL.createObjectURL(
-              new Blob(t.parts, { type: "application/octet-stream" }),
-            );
-        log({ dir: "Received", name: t.name, size: t.size, url });
-        send("complete", { id: t.id });
-        incoming = null;
-        refresh();
+        t.ended = true;
+        await finishIncoming(t);
       }
     }
     if (o && m.id === o.id) {
@@ -276,25 +321,32 @@ export function transfers(channel, update, log, notify) {
     }
   }
   let pending = Promise.resolve();
-  channel.binaryType = "arraybuffer";
-  channel.bufferedAmountLowThreshold = LOW_BUFFERED;
-  channel.onbufferedamountlow = () => {
-    if (!dead && outgoing) pump(outgoing);
-  };
-  channel.onmessage = (e) => {
-    pending = pending
-      .then(() => receive(e.data))
-      .catch(() => {
-        stopIn();
-        notify("Transfer interrupted. Check disk space and retry.");
-      });
-  };
+  function addLane(c) {
+    if (dead || lanes.includes(c)) return;
+    c.binaryType = "arraybuffer";
+    c.bufferedAmountLowThreshold = LOW_BUFFERED;
+    c.onbufferedamountlow = () => {
+      if (!dead && outgoing) pump(outgoing);
+    };
+    c.onmessage = (e) => {
+      pending = pending
+        .then(() => receive(e.data))
+        .catch(() => {
+          stopIn();
+          notify("Transfer interrupted. Check disk space and retry.");
+        });
+    };
+    lanes.push(c);
+    if (outgoing && outgoing.status === "Sending") pump(outgoing);
+  }
+  addLane(channel);
   return {
     add(files) {
       queue.push(...files);
       next();
       refresh();
     },
+    addLane,
     accept,
     stopIn,
     cancel() {
@@ -316,6 +368,7 @@ export function transfers(channel, update, log, notify) {
     dispose() {
       dead = true;
       incoming?.writer?.abort().catch(() => {});
+      incoming?.reorder?.clear();
       queue = [];
       incoming = outgoing = null;
       refresh();

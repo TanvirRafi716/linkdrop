@@ -59,16 +59,20 @@ const failure =
   "Could not connect directly or through an available relay. Try another network.";
 export function online({ view, progress, activity, notify }, name, nearby) {
   const prefix = nearby ? "linkdrop-lan-v1-" : "linkdrop-world-v1-";
-  let node, connection, io, timer, host, remote, check;
-  let retryTimer, expires, gen = 0;
+  let node, connection, io, timer, host, remote, check, activeCode;
+  let retryTimer, laneTimer, expires, gen = 0;
+  let extra = [];
   function stop(message) {
     gen++;
     clearTimeout(retryTimer);
+    clearTimeout(laneTimer);
     clearTimeout(timer);
     clearRelay();
     const old = node;
     node = null;
     connection = null;
+    for (const c of extra) c.close();
+    extra = [];
     io?.dispose();
     io = null;
     old?.destroy();
@@ -83,7 +87,27 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     clearTimeout(timer);
     io = transfers(connection.dataChannel, progress, activity, notify);
     view({ io, peer: remote });
-    node.disconnect();
+    if (!nearby && node && activeCode && check) {
+      if (!host) {
+        for (let lane = 1; lane <= 3; lane++) {
+          const c = node.connect(prefix + activeCode, {
+            serialization: "raw",
+            reliable: true,
+            metadata: { lane, check },
+          });
+          extra.push(c);
+          c.on("open", () => {
+            if (io && c.dataChannel) io.addLane(c.dataChannel);
+          });
+        }
+      }
+      const p = node;
+      laneTimer = setTimeout(() => {
+        if (node === p) p.disconnect();
+      }, 8000);
+    } else {
+      node?.disconnect();
+    }
   }
   function attach(c) {
     if (connection || c.serialization !== "raw") {
@@ -132,6 +156,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     host = !target;
     check = null;
     const code = target || previousCode || String(100000 + (number() % 900000));
+    activeCode = code;
     if (!attempt) expires = Date.now() + 300000;
     if (Date.now() >= expires)
       return stop("Invitation expired. Create a new code.");
@@ -187,8 +212,23 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       );
     });
     p.on("connection", (c) => {
-      if (node === p && host && !connection) attach(c);
-      else c.close();
+      if (node !== p || !host) return c.close();
+      if (!connection) return attach(c);
+      if (
+        !nearby &&
+        io &&
+        c.serialization === "raw" &&
+        c.metadata?.lane > 0 &&
+        c.metadata?.check === check &&
+        extra.length < 3
+      ) {
+        extra.push(c);
+        c.on("open", () => {
+          if (io && c.dataChannel) io.addLane(c.dataChannel);
+        });
+        return;
+      }
+      c.close();
     });
     p.on("open", () => {
       if (node !== p) return;
