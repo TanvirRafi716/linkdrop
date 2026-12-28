@@ -1,0 +1,12 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Local Netlify & tooling
+.netlify/
+.hallmark/
+*.zip
+
+# Secrets / env files
+.env
+.env.*
