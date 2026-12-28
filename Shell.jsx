@@ -216,8 +216,8 @@ function App() {
     else setQR("");
   }, [link, code]);
   useEffect(() => {
-    if (world && hosted) checkRelay().then(setRelayState);
-  }, [world]);
+    if (world && hosted && !io && !modal) checkRelay().then(setRelayState);
+  }, [world, io, modal]);
   const show = (modal) => view((s) => ({ ...s, modal }));
   const close = () =>
     ["invite", "request", "waiting", "connecting"].includes(modal)

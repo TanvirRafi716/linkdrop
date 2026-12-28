@@ -9,9 +9,6 @@ let relayConfig;
 let relayPromise;
 export function clearRelay() {
   relayConfig = null;
-  try {
-    sessionStorage.removeItem("worldAccess");
-  } catch {}
 }
 export async function enableRelay(access) {
   const code = (access || "").trim();
@@ -34,22 +31,13 @@ export async function enableRelay(access) {
     iceServers: [...DEFAULT_STUN, ...iceServers],
     expires: Date.now() + 14340000,
   };
-  if (code) {
-    try {
-      sessionStorage.setItem("worldAccess", code);
-    } catch {}
-  }
   return "ok";
 }
 export async function checkRelay() {
   if (relayConfig?.expires > Date.now()) return "ok";
   if (location.protocol !== "https:") return "none";
-  let saved = "";
-  try {
-    saved = sessionStorage.getItem("worldAccess") || "";
-  } catch {}
   if (!relayPromise) {
-    relayPromise = enableRelay(saved)
+    relayPromise = enableRelay("")
       .then(() => "ok")
       .catch((e) => (e?.locked ? "locked" : "none"))
       .finally(() => {
@@ -77,6 +65,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     gen++;
     clearTimeout(retryTimer);
     clearTimeout(timer);
+    clearRelay();
     const old = node;
     node = null;
     connection = null;
