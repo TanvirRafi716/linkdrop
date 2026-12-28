@@ -2,10 +2,11 @@ export const bytes = (n) => {
   const i = Math.min(4, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)));
   return `${+(n / 1024 ** i).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
-const CHUNK_SIZE = 65536;
-const WINDOW_SIZE = 8388608;
-const MAX_BUFFERED = 4194304;
-const LOW_BUFFERED = 1048576;
+const CHUNK_SIZE = 16384;
+const READ_BLOCK = 2097152;
+const WINDOW_SIZE = 16777216;
+const MAX_BUFFERED = 1048576;
+const LOW_BUFFERED = 262144;
 const ACK_STEP = 1048576;
 const WRITE_BATCH = 4194304;
 
@@ -86,7 +87,11 @@ export function transfers(channel, update, log, notify) {
     await t.writer.write(blob);
   }
   async function pump(t) {
-    if (t.busy || t.status !== "Sending") return;
+    if (t.status !== "Sending") return;
+    if (t.busy) {
+      t.more = true;
+      return;
+    }
     t.busy = true;
     try {
       while (
@@ -97,14 +102,29 @@ export function transfers(channel, update, log, notify) {
         channel.bufferedAmount < MAX_BUFFERED &&
         t.sent < t.size
       ) {
-        const chunk = await t.file
-          .slice(t.sent, t.sent + CHUNK_SIZE)
-          .arrayBuffer();
-        if (dead || outgoing !== t || t.status !== "Sending") break;
-        channel.send(chunk);
-        t.sent += chunk.byteLength;
+        if (!t.buf || t.bufPos >= t.buf.byteLength) {
+          t.buf = await t.file
+            .slice(t.sent, Math.min(t.size, t.sent + READ_BLOCK))
+            .arrayBuffer();
+          t.bufPos = 0;
+          if (dead || outgoing !== t || t.status !== "Sending") break;
+        }
+        while (
+          !dead &&
+          outgoing === t &&
+          t.status === "Sending" &&
+          t.bufPos < t.buf.byteLength &&
+          t.sent - t.done < WINDOW_SIZE &&
+          channel.bufferedAmount < MAX_BUFFERED
+        ) {
+          const end = Math.min(t.bufPos + CHUNK_SIZE, t.buf.byteLength);
+          channel.send(new Uint8Array(t.buf, t.bufPos, end - t.bufPos));
+          t.sent += end - t.bufPos;
+          t.bufPos = end;
+        }
       }
       if (!dead && outgoing === t && t.sent === t.size && !t.ended) {
+        t.buf = null;
         send("end", { id: t.id });
         t.ended = true;
       }
@@ -113,6 +133,10 @@ export function transfers(channel, update, log, notify) {
       stopOut("Could not read or send this file.");
     } finally {
       t.busy = false;
+      if (t.more && !dead && outgoing === t && t.status === "Sending") {
+        t.more = false;
+        pump(t);
+      }
     }
   }
   async function accept(disk, resume = false) {
