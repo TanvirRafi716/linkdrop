@@ -3,7 +3,7 @@ export const bytes = (n) => {
   return `${+(n / 1024 ** i).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
 const HEADER = 12;
-const CHUNK_SIZE = 32768;
+const CHUNK_SIZE = 16372;
 const READ_BLOCK = 4194304;
 const WINDOW_SIZE = 33554432;
 const MAX_BUFFERED = 1048576;
@@ -63,7 +63,7 @@ export function transfers(channel, update, log, notify) {
       resumed: 0,
       status: "Waiting for approval",
     };
-    send("offer", { id, name: outgoing.name, size: file.size });
+    send("offer", { id, name: outgoing.name, size: file.size, v: 2 });
     refresh();
   }
   function stopOut(message) {
@@ -199,7 +199,7 @@ export function transfers(channel, update, log, notify) {
       t.status = "Receiving";
       t.start = Date.now();
       refresh();
-      send("accept", { id: t.id, offset: t.done });
+      send("accept", { id: t.id, offset: t.done, v: 2 });
     } catch {
       t.status = "Incoming file";
       refresh();
@@ -211,7 +211,11 @@ export function transfers(channel, update, log, notify) {
       return;
     if (t.writer) {
       await flushWriter(t);
-      await t.writer.close();
+      try {
+        await t.writer.close();
+      } catch {
+        throw Error("Browser blocked saving this file type to disk. Try Accept instead.");
+      }
     }
     if (dead || incoming !== t) return;
     const url = t.writer
@@ -230,14 +234,26 @@ export function transfers(channel, update, log, notify) {
       o = outgoing;
     if (typeof data !== "string") {
       if (!t || t.status !== "Receiving") return;
-      if (data.byteLength < HEADER) throw Error();
-      const view = new DataView(data);
+      const buf =
+        data instanceof ArrayBuffer
+          ? data
+          : data instanceof Blob
+            ? await data.arrayBuffer()
+            : ArrayBuffer.isView(data)
+              ? data.buffer.slice(
+                  data.byteOffset,
+                  data.byteOffset + data.byteLength,
+                )
+              : null;
+      if (!buf || buf.byteLength < HEADER) throw Error("Invalid data packet.");
+      const view = new DataView(buf);
       const id = view.getUint32(0);
       const offset = view.getFloat64(4);
       if (id !== t.id) return;
-      const chunk = new Uint8Array(data, HEADER);
-      if (offset < t.nextOffset || offset + chunk.byteLength > t.size)
-        throw Error();
+      const chunk = new Uint8Array(buf, HEADER);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset + chunk.byteLength > t.size)
+        throw Error("Out-of-bounds chunk received.");
+      if (offset < t.nextOffset) return;
       t.reorder.set(offset, chunk);
       while (t.reorder.has(t.nextOffset)) {
         const nextChunk = t.reorder.get(t.nextOffset);
@@ -270,6 +286,10 @@ export function transfers(channel, update, log, notify) {
       Number.isSafeInteger(m.size) &&
       m.size >= 0
     ) {
+      if (m.v !== 2) {
+        send("reject", { id: m.id });
+        return notify("Other device has an older version open. Reload both tabs and try again.");
+      }
       incoming = {
         id: m.id,
         size: m.size,
@@ -296,6 +316,10 @@ export function transfers(channel, update, log, notify) {
     }
     if (o && m.id === o.id) {
       if (m.type === "accept" && !o.start) {
+        if (m.v !== 2) {
+          send("cancel", { id: o.id });
+          return stopOut("Other device has an older version open. Reload both tabs and try again.");
+        }
         const offset =
           Number.isSafeInteger(m.offset) && m.offset > 0 && m.offset < o.size
             ? m.offset
@@ -331,9 +355,10 @@ export function transfers(channel, update, log, notify) {
     c.onmessage = (e) => {
       pending = pending
         .then(() => receive(e.data))
-        .catch(() => {
+        .catch((err) => {
+          console.error("Transfer error:", err);
           stopIn();
-          notify("Transfer interrupted. Check disk space and retry.");
+          notify(err?.message || "Transfer interrupted. Check disk space and retry.");
         });
     };
     lanes.push(c);
