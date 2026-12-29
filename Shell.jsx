@@ -32,6 +32,7 @@ import {
   Wifi,
   Globe,
   Lock,
+  UserPlus,
 } from "lucide-react";
 import QR from "qrcode";
 import { connect, local, hosted, initialMode } from "./connect";
@@ -108,12 +109,13 @@ function Item({ item, copy }) {
     </article>
   );
 }
-function Transfer({ t, io, receive }) {
+function Transfer({ t, io, receive, label }) {
   const moved = Math.max(0, t.done - (t.resumed || 0));
   const speed = moved / Math.max(0.1, (Date.now() - t.start) / 1000);
   return (
     <article className="item">
       <small>
+        {label ? `${label} • ` : ""}
         {t.status} • {bytes(t.size)}
       </small>
       <p>{t.name}</p>
@@ -203,7 +205,7 @@ function App() {
     });
     view((current) => ({ ...current }));
   }, []);
-  const { modal, io, peer, code, token } = state,
+  const { modal, io, peer, peers, code, token } = state,
     api = session.current;
   const address = host || net.hosts[0] || net.current,
     link = cloud
@@ -221,7 +223,9 @@ function App() {
   const show = (modal) => view((s) => ({ ...s, modal }));
   const close = () =>
     ["invite", "request", "waiting", "connecting"].includes(modal)
-      ? api.leave()
+      ? io
+        ? api.cancelInvite()
+        : api.leave()
       : show(null);
   const pair = async () => {
     if (world && hosted) {
@@ -370,10 +374,30 @@ function App() {
         <section className="desk">
           <small>
             <Check />
-            Connected to
+            {peers?.length > 1
+              ? `Connected to ${peers.length} devices`
+              : "Connected to"}
           </small>
           <h1>{peer}</h1>
-          <p>Drop files here or choose what to send.</p>
+          {peers?.length > 1 && (
+            <nav className="actions">
+              {peers.map((p) => (
+                <button
+                  key={p.id}
+                  className="secondary"
+                  onClick={() => api.leave(null, p.id)}
+                >
+                  {p.name}
+                  <X />
+                </button>
+              ))}
+            </nav>
+          )}
+          <p>
+            {peers?.length > 1
+              ? "Drop files here to send to all connected devices."
+              : "Drop files here or choose what to send."}
+          </p>
           <input id="files" type="file" hidden multiple onChange={add} />
           <input
             id="folder"
@@ -402,16 +426,37 @@ function App() {
               <MessageSquare />
               Send text
             </button>
+            {!world && (
+              <button className="secondary" onClick={pair}>
+                <UserPlus />
+                Add device
+              </button>
+            )}
           </nav>
-          {tasks.in && <Transfer t={tasks.in} io={io} receive />}
-          {tasks.out && <Transfer t={tasks.out} io={io} />}
+          {tasks.byPeer?.length > 1 ? (
+            tasks.byPeer.map((p) => (
+              <React.Fragment key={p.id}>
+                {p.tasks.in && (
+                  <Transfer t={p.tasks.in} io={p.io} receive label={p.name} />
+                )}
+                {p.tasks.out && (
+                  <Transfer t={p.tasks.out} io={p.io} label={p.name} />
+                )}
+              </React.Fragment>
+            ))
+          ) : (
+            <>
+              {tasks.in && <Transfer t={tasks.in} io={io} receive />}
+              {tasks.out && <Transfer t={tasks.out} io={io} />}
+            </>
+          )}
           {tasks.queued > 0 && <small>{tasks.queued} queued</small>}
           {items.slice(0, 3).map((item, i) => (
             <Item key={i} item={item} copy={copy} />
           ))}
           <button onClick={() => api.leave()}>
             <Unplug />
-            Disconnect
+            {peers?.length > 1 ? "Disconnect all" : "Disconnect"}
           </button>
         </section>
       )}

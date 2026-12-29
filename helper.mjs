@@ -57,25 +57,48 @@ const sockets = new WebSocketServer({
     allowed(req) && origin === `http://${req.headers.host}`,
 });
 const invites = new Map();
-const send = (s, type, props = {}) =>
-  s.send(JSON.stringify({ type, ...props }));
-function reset(s) {
+const send = (s, type, props = {}) => {
+  if (s.readyState === 1) s.send(JSON.stringify({ type, ...props }));
+};
+function clearInvite(s) {
   clearTimeout(s.timer);
   invites.delete(s.code);
   s.code = null;
-  const p = s.peer;
-  s.peer = null;
-  s.active = false;
-  if (p) {
-    p.peer = null;
-    reset(p);
-    send(p, "left");
+  s.token = null;
+  if (s.pendingGuest) {
+    const g = s.pendingGuest;
+    s.pendingGuest = null;
+    if (g.pendingHost === s) {
+      g.pendingHost = null;
+      send(g, "left", { peerId: s.id });
+    }
+  }
+  if (s.pendingHost) {
+    const h = s.pendingHost;
+    s.pendingHost = null;
+    if (h.pendingGuest === s) {
+      h.pendingGuest = null;
+      send(h, "left", { peerId: s.id });
+    }
   }
 }
+function unlink(s, peerId) {
+  const p = s.peers.get(peerId);
+  if (!p) return;
+  s.peers.delete(peerId);
+  p.peers.delete(s.id);
+  send(p, "left", { peerId: s.id });
+}
+function resetAll(s) {
+  clearInvite(s);
+  for (const peerId of [...s.peers.keys()]) unlink(s, peerId);
+}
 sockets.on("connection", (s, req) => {
+  s.id = randomUUID();
+  s.peers = new Map();
   send(s, "hosts", { hosts: hosts.slice(2), current: req.headers.host });
   let last = 0;
-  s.on("close", () => reset(s));
+  s.on("close", () => resetAll(s));
   s.on("message", (raw) => {
     let m;
     try {
@@ -84,28 +107,33 @@ sockets.on("connection", (s, req) => {
       return;
     }
     if (!m?.type) return;
-    if (m.type === "leave") return reset(s);
-    if (m.type === "invite" && !s.peer) {
-      reset(s);
+    if (m.type === "cancelInvite") return clearInvite(s);
+    if (m.type === "leave") {
+      if (m.peerId) return unlink(s, m.peerId);
+      return resetAll(s);
+    }
+    if (m.type === "invite") {
+      clearInvite(s);
       do {
         s.code = String(randomInt(100000, 1000000));
       } while (invites.has(s.code));
       s.token = randomUUID();
       invites.set(s.code, s);
       s.timer = setTimeout(() => {
-        reset(s);
+        clearInvite(s);
         send(s, "error", {
           message: "Code expired. Create another invitation.",
         });
       }, 300000);
       return send(s, "invite", { code: s.code, token: s.token });
     }
-    if (m.type === "join" && !s.peer) {
+    if (m.type === "join") {
       const p = invites.get(m.code);
       if (
         !p ||
         p === s ||
-        p.peer ||
+        p.pendingGuest ||
+        s.peers.has(p.id) ||
         Date.now() - last < 750 ||
         (m.token && p.token !== m.token)
       ) {
@@ -114,24 +142,39 @@ sockets.on("connection", (s, req) => {
           message: "Check the code and the host address, then try again.",
         });
       }
-      reset(s);
-      s.peer = p;
-      p.peer = s;
+      clearInvite(s);
       invites.delete(p.code);
-      p.owner = true;
-      s.owner = false;
-      return send(p, "request", { name: String(m.name).slice(0, 32) });
+      p.code = null;
+      p.pendingGuest = s;
+      s.pendingHost = p;
+      return send(p, "request", {
+        peerId: s.id,
+        name: String(m.name).slice(0, 32),
+      });
     }
-    const p = s.peer;
-    if (!p) return;
-    if (m.type === "allow" && s.owner && !s.active) {
+    if (m.type === "allow" && s.pendingGuest) {
+      const g = s.pendingGuest;
       clearTimeout(s.timer);
-      s.active = p.active = true;
-      send(p, "ready", { name: String(m.name).slice(0, 32) });
-      return send(s, "ready", { start: true });
+      s.pendingGuest = null;
+      g.pendingHost = null;
+      s.peers.set(g.id, g);
+      g.peers.set(s.id, s);
+      send(g, "ready", { peerId: s.id, name: String(m.name).slice(0, 32) });
+      return send(s, "ready", { peerId: g.id, start: true });
     }
-    if (s.active && m.type === "signal")
-      send(p, "signal", { description: m.description, candidate: m.candidate });
+    if (m.type === "signal") {
+      const target = m.peerId
+        ? s.peers.get(m.peerId)
+        : s.peers.size === 1
+          ? [...s.peers.values()][0]
+          : null;
+      if (target)
+        send(target, "signal", {
+          peerId: s.id,
+          description: m.description,
+          candidate: m.candidate,
+        });
+    }
   });
 });
 server.listen(port, "0.0.0.0", () =>

@@ -59,54 +59,201 @@ const failure =
   "Could not connect directly or through an available relay. Try another network.";
 export function online({ view, progress, activity, notify }, name, nearby) {
   const prefix = nearby ? "linkdrop-lan-v1-" : "linkdrop-world-v1-";
-  let node, connection, io, timer, host, remote, check, activeCode;
-  let retryTimer, laneTimer, expires, gen = 0;
-  let extra = [];
-  function stop(message) {
+  const peers = new Map();
+  let node, connection, timer, host, remote, check, activeCode;
+  let retryTimer, expires, gen = 0, nextId = 0;
+
+  function emitProgress() {
+    const list = [...peers.values()];
+    if (!list.length) return progress({});
+    const first = list[0].tasks || {};
+    progress({
+      out: first.out,
+      in: first.in,
+      queued: list.reduce((n, p) => n + (p.tasks?.queued || 0), 0),
+      byPeer: list.map((p) => ({
+        id: p.id,
+        name: p.name,
+        io: p.io,
+        tasks: p.tasks || {},
+      })),
+    });
+  }
+  function buildMultiIo() {
+    const list = [...peers.values()];
+    if (!list.length) return null;
+    return {
+      add(files) {
+        for (const p of peers.values()) p.io.add(files);
+      },
+      text(text) {
+        for (const p of peers.values()) p.io.text(text);
+      },
+      accept(disk, resume) {
+        list[0]?.io.accept(disk, resume);
+      },
+      stopIn() {
+        list[0]?.io.stopIn();
+      },
+      cancel() {
+        for (const p of peers.values()) p.io.cancel();
+      },
+      pause() {
+        for (const p of peers.values()) p.io.pause();
+      },
+      dispose() {
+        for (const p of peers.values()) p.io.dispose();
+      },
+    };
+  }
+  function syncView(extra = {}) {
+    const list = [...peers.values()];
+    const io = buildMultiIo();
+    emitProgress();
+    view({
+      ...(io
+        ? {
+            io,
+            peer: list.map((p) => p.name).join(", "),
+            peers: list.map((p) => ({ id: p.id, name: p.name })),
+          }
+        : {}),
+      ...extra,
+    });
+  }
+  function clearPending(message) {
     gen++;
     clearTimeout(retryTimer);
-    clearTimeout(laneTimer);
+    clearTimeout(timer);
+    const old = node;
+    node = null;
+    connection = null;
+    check = null;
+    remote = null;
+    old?.destroy();
+    if (!peers.size) clearRelay();
+    syncView();
+    if (message) notify(message);
+  }
+  function dropPeer(id, message) {
+    const entry = peers.get(id);
+    if (!entry) return;
+    clearTimeout(entry.laneTimer);
+    for (const c of entry.extra) c.close();
+    entry.io?.dispose();
+    entry.node?.destroy();
+    peers.delete(id);
+    if (!peers.size) clearRelay();
+    syncView();
+    if (message) notify(message);
+  }
+  function stop(message, peerId) {
+    if (peerId) return dropPeer(peerId, message);
+    gen++;
+    clearTimeout(retryTimer);
     clearTimeout(timer);
     clearRelay();
     const old = node;
     node = null;
     connection = null;
-    for (const c of extra) c.close();
-    extra = [];
-    io?.dispose();
-    io = null;
+    check = null;
+    remote = null;
     old?.destroy();
+    for (const entry of peers.values()) {
+      clearTimeout(entry.laneTimer);
+      for (const c of entry.extra) c.close();
+      entry.io?.dispose();
+      entry.node?.destroy();
+    }
+    peers.clear();
+    progress({});
     view({});
     if (message) notify(message);
   }
   function limit(ms, message) {
     clearTimeout(timer);
-    timer = setTimeout(() => stop(message), ms);
+    timer = setTimeout(() => clearPending(message), ms);
   }
   function start() {
     clearTimeout(timer);
-    io = transfers(connection.dataChannel, progress, activity, notify);
-    view({ io, peer: remote });
-    if (!nearby && node && activeCode && check) {
-      if (!host) {
+    const id = "p-" + ++nextId;
+    const pNode = node;
+    const pConn = connection;
+    const pCheck = check;
+    const pCode = activeCode;
+    const pHost = host;
+    const entry = {
+      id,
+      name: remote,
+      node: pNode,
+      conn: pConn,
+      extra: [],
+      tasks: {},
+    };
+    entry.io = transfers(
+      pConn.dataChannel,
+      (t) => {
+        entry.tasks = t;
+        emitProgress();
+      },
+      activity,
+      notify,
+    );
+    peers.set(id, entry);
+    node = null;
+    connection = null;
+    check = null;
+    remote = null;
+    pConn.on("close", () => {
+      if (peers.has(id))
+        dropPeer(
+          id,
+          peers.size > 1
+            ? `${entry.name} disconnected.`
+            : "Device disconnected.",
+        );
+    });
+    pConn.on("error", () => {
+      if (peers.has(id)) dropPeer(id, failure);
+    });
+    syncView();
+    if (!nearby && pNode && pCode && pCheck) {
+      if (!pHost) {
         for (let lane = 1; lane <= 7; lane++) {
-          const c = node.connect(prefix + activeCode, {
+          const c = pNode.connect(prefix + pCode, {
             serialization: "raw",
             reliable: true,
-            metadata: { lane, check },
+            metadata: { lane, check: pCheck },
           });
-          extra.push(c);
+          entry.extra.push(c);
           c.on("open", () => {
-            if (io && c.dataChannel) io.addLane(c.dataChannel);
+            if (peers.has(id) && c.dataChannel) entry.io.addLane(c.dataChannel);
           });
         }
+      } else {
+        pNode.on("connection", (c) => {
+          if (
+            peers.has(id) &&
+            c.serialization === "raw" &&
+            c.metadata?.lane > 0 &&
+            c.metadata?.check === pCheck &&
+            entry.extra.length < 7
+          ) {
+            entry.extra.push(c);
+            c.on("open", () => {
+              if (peers.has(id) && c.dataChannel)
+                entry.io.addLane(c.dataChannel);
+            });
+          } else {
+            c.close();
+          }
+        });
       }
-      const p = node;
-      laneTimer = setTimeout(() => {
-        if (node === p) p.disconnect();
+      entry.laneTimer = setTimeout(() => {
+        if (peers.has(id)) pNode.disconnect();
       }, 10000);
     } else {
-      node?.disconnect();
+      pNode?.disconnect();
     }
   }
   function attach(c) {
@@ -117,17 +264,17 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     connection = c;
     limit(35000, failure);
     c.on("close", () => {
-      if (connection === c) stop("Device disconnected.");
+      if (connection === c) clearPending("Device disconnected.");
     });
     c.on("error", () => {
-      if (connection === c) stop(failure);
+      if (connection === c) clearPending(failure);
     });
     c.on("open", () => {
       if (c !== connection) return c.close();
       limit(90000, "Approval timed out. Pair again.");
       const channel = c.dataChannel;
       channel.onmessage = ({ data }) => {
-        if (connection !== c || io) return;
+        if (connection !== c) return;
         try {
           const m = JSON.parse(data);
           if (typeof m.name !== "string" || !/^\d{4}$/.test(m.check))
@@ -135,19 +282,19 @@ export function online({ view, progress, activity, notify }, name, nearby) {
           if (host && m.type === "hello" && !check) {
             remote = m.name.slice(0, 32);
             check = m.check;
-            view({ modal: "request", name: remote, check });
+            syncView({ modal: "request", name: remote, check });
           } else if (!host && m.type === "accepted" && m.check === check) {
             remote = m.name.slice(0, 32);
             start();
           } else throw Error();
         } catch {
-          stop("Invalid pairing response.");
+          clearPending("Invalid pairing response.");
         }
       };
       if (!host) {
         check = String(1000 + (number() % 9000));
         channel.send(JSON.stringify({ type: "hello", name: name(), check }));
-        view({ modal: "waiting", check });
+        syncView({ modal: "waiting", check });
       }
     });
   }
@@ -159,8 +306,8 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     activeCode = code;
     if (!attempt) expires = Date.now() + 300000;
     if (Date.now() >= expires)
-      return stop("Invitation expired. Create a new code.");
-    view({ modal: "connecting", retry: attempt > 0 });
+      return clearPending("Invitation expired. Create a new code.");
+    syncView({ modal: "connecting", retry: attempt > 0 });
     limit(20000, "Pairing service unavailable. Check your internet and retry.");
     const iceServers = nearby
       ? []
@@ -172,11 +319,11 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     if (myGen !== gen) return;
     if (iceServers === "locked") {
       clearTimeout(timer);
-      view({ modal: "unlock", next: { pair: true } });
+      syncView({ modal: "unlock", next: { pair: true } });
       return;
     }
     if (Date.now() >= expires)
-      return stop("Invitation expired. Create a new code.");
+      return clearPending("Invitation expired. Create a new code.");
     const p = (node = new Peer(
       host ? prefix + code : "linkdrop-guest-" + number() + "-" + number(),
       {
@@ -184,57 +331,62 @@ export function online({ view, progress, activity, notify }, name, nearby) {
         config: { iceServers },
       },
     ));
-    function retry(){
+    function retry() {
       clearTimeout(timer);
-      node=null;connection=null;
+      node = null;
+      connection = null;
       p.destroy();
-      view({modal:'connecting',retry:true});
-      retryTimer=setTimeout(()=>open(target,code,attempt+1),[800,1700,3000][attempt]);
+      syncView({ modal: "connecting", retry: true });
+      retryTimer = setTimeout(
+        () => open(target, code, attempt + 1),
+        [800, 1700, 3000][attempt],
+      );
     }
-    p.on('disconnected',()=>{
-      if(node!==p||io||connection?.open)return;
-      if(attempt<3)retry();else stop('Pairing service disconnected. Create a new code.');
+    p.on("disconnected", () => {
+      if (node !== p || connection?.open) return;
+      if (attempt < 3) retry();
+      else clearPending("Pairing service disconnected. Create a new code.");
     });
     p.on("error", (e) => {
-      if (node !== p || io) return;
-      if(attempt<3&&!connection?.open&&(['network','socket-error','socket-closed','peer-unavailable'].includes(e.type)||(attempt&&e.type==='unavailable-id')))return retry();
-      if(e.type==='peer-unavailable'&&!host){
-        stop();
-        view({modal:'join',preset:code,problem:`No active ${nearby?'Nearby':'Worldwide'} invitation found. Ask the sender to keep Pair device open in the same mode and send a fresh code.`});
-        return;
-      }
-      stop(
-        e.type === "unavailable-id"
-            ? "Code busy. Create another invitation."
-            : e.type === "webrtc"
-              ? failure
-              : "Could not reach PeerJS. Check your internet and retry.",
-      );
-    });
-    p.on("connection", (c) => {
-      if (node !== p || !host) return c.close();
-      if (!connection) return attach(c);
+      if (node !== p) return;
       if (
-        !nearby &&
-        io &&
-        c.serialization === "raw" &&
-        c.metadata?.lane > 0 &&
-        c.metadata?.check === check &&
-        extra.length < 7
-      ) {
-        extra.push(c);
-        c.on("open", () => {
-          if (io && c.dataChannel) io.addLane(c.dataChannel);
+        attempt < 3 &&
+        !connection?.open &&
+        ([
+          "network",
+          "socket-error",
+          "socket-closed",
+          "peer-unavailable",
+        ].includes(e.type) ||
+          (attempt && e.type === "unavailable-id"))
+      )
+        return retry();
+      if (e.type === "peer-unavailable" && !host) {
+        clearPending();
+        syncView({
+          modal: "join",
+          preset: code,
+          problem: `No active ${nearby ? "Nearby" : "Worldwide"} invitation found. Ask the sender to keep Pair device open in the same mode and send a fresh code.`,
         });
         return;
       }
-      c.close();
+      clearPending(
+        e.type === "unavailable-id"
+          ? "Code busy. Create another invitation."
+          : e.type === "webrtc"
+            ? failure
+            : "Could not reach PeerJS. Check your internet and retry.",
+      );
+    });
+    p.on("connection", (c) => {
+      if (node === p && host && !connection) attach(c);
+      else if (node === p) c.close();
     });
     p.on("open", () => {
       if (node !== p) return;
       if (host) {
-        limit(expires-Date.now(), "Invitation expired. Pair again.");
-        view({ modal: "invite", code });
+        limit(expires - Date.now(), "Invitation expired. Pair again.");
+        syncView({ modal: "invite", code });
       } else
         attach(
           p.connect(prefix + code, { serialization: "raw", reliable: true }),
@@ -242,11 +394,11 @@ export function online({ view, progress, activity, notify }, name, nearby) {
     });
   }
   function allow() {
-    if (!host || !check || !connection?.open) return stop(failure);
+    if (!host || !check || !connection?.open) return clearPending(failure);
     connection.dataChannel.send(
       JSON.stringify({ type: "accepted", name: name(), check }),
     );
     start();
   }
-  return { open, allow, stop };
+  return { open, allow, stop, cancelInvite: () => clearPending() };
 }
