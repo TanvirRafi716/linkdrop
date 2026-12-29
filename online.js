@@ -198,6 +198,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       },
       activity,
       notify,
+      pConn.peerConnection?.sctp?.maxMessageSize,
     );
     peers.set(id, entry);
     node = null;
@@ -217,9 +218,10 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       if (peers.has(id)) dropPeer(id, failure);
     });
     syncView();
-    if (!nearby && pNode && pCode && pCheck) {
+    const laneCount = nearby ? 3 : 7;
+    if (pNode && pCode && pCheck) {
       if (!pHost) {
-        for (let lane = 1; lane <= 7; lane++) {
+        for (let lane = 1; lane <= laneCount; lane++) {
           const c = pNode.connect(prefix + pCode, {
             serialization: "raw",
             reliable: true,
@@ -237,7 +239,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
             c.serialization === "raw" &&
             c.metadata?.lane > 0 &&
             c.metadata?.check === pCheck &&
-            entry.extra.length < 7
+            entry.extra.length < laneCount
           ) {
             entry.extra.push(c);
             c.on("open", () => {
@@ -251,7 +253,7 @@ export function online({ view, progress, activity, notify }, name, nearby) {
       }
       entry.laneTimer = setTimeout(() => {
         if (peers.has(id)) pNode.disconnect();
-      }, 10000);
+      }, nearby ? 5000 : 10000);
     } else {
       pNode?.disconnect();
     }

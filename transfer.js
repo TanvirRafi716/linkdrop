@@ -3,15 +3,16 @@ export const bytes = (n) => {
   return `${+(n / 1024 ** i).toFixed(1)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
 const HEADER = 12;
-const CHUNK_SIZE = 16372;
 const READ_BLOCK = 4194304;
 const WINDOW_SIZE = 33554432;
-const MAX_BUFFERED = 1048576;
-const LOW_BUFFERED = 262144;
-const ACK_STEP = 1048576;
+const MAX_BUFFERED = 4194304;
+const LOW_BUFFERED = 2097152;
+const ACK_STEP = 2097152;
 const WRITE_BATCH = 4194304;
 
-export function transfers(channel, update, log, notify) {
+export function transfers(channel, update, log, notify, maxMessageSize = 65536) {
+  const CHUNK_SIZE =
+    Math.min(65536, Math.max(16384, maxMessageSize || 65536)) - HEADER;
   const lanes = [];
   let outgoing,
     incoming,
@@ -344,7 +345,84 @@ export function transfers(channel, update, log, notify) {
       if (m.type === "reject") stopOut("File declined or canceled.");
     }
   }
-  let pending = Promise.resolve();
+  let pending = null;
+  function handleIncoming(data) {
+    if (
+      !pending &&
+      data instanceof ArrayBuffer &&
+      incoming &&
+      incoming.status === "Receiving" &&
+      !incoming.writer &&
+      data.byteLength >= HEADER
+    ) {
+      try {
+        const t = incoming;
+        const view = new DataView(data);
+        const id = view.getUint32(0);
+        const offset = view.getFloat64(4);
+        if (id !== t.id) return;
+        const chunk = new Uint8Array(data, HEADER);
+        if (
+          !Number.isSafeInteger(offset) ||
+          offset < 0 ||
+          offset + chunk.byteLength > t.size
+        )
+          throw Error("Out-of-bounds chunk received.");
+        if (offset < t.nextOffset) return;
+        if (offset === t.nextOffset && t.reorder.size === 0) {
+          t.parts.push(chunk);
+          t.nextOffset += chunk.byteLength;
+        } else {
+          t.reorder.set(offset, chunk);
+          while (t.reorder.has(t.nextOffset)) {
+            const nextChunk = t.reorder.get(t.nextOffset);
+            t.reorder.delete(t.nextOffset);
+            t.parts.push(nextChunk);
+            t.nextOffset += nextChunk.byteLength;
+          }
+        }
+        t.done = t.nextOffset;
+        if (t.done - t.lastAck >= ACK_STEP || t.done === t.size) {
+          t.lastAck = t.done;
+          send("ack", { id: t.id, done: t.done });
+          refresh();
+        }
+        if (t.ended && t.nextOffset === t.size) {
+          const p = (pending = finishIncoming(t)
+            .catch((err) => {
+              console.error("Transfer error:", err);
+              stopIn();
+              notify(
+                err?.message || "Transfer interrupted. Check disk space and retry.",
+              );
+            })
+            .finally(() => {
+              if (pending === p) pending = null;
+            }));
+        }
+        return;
+      } catch (err) {
+        console.error("Transfer error:", err);
+        stopIn();
+        notify(
+          err?.message || "Transfer interrupted. Check disk space and retry.",
+        );
+        return;
+      }
+    }
+    const p = (pending = (pending || Promise.resolve())
+      .then(() => receive(data))
+      .catch((err) => {
+        console.error("Transfer error:", err);
+        stopIn();
+        notify(
+          err?.message || "Transfer interrupted. Check disk space and retry.",
+        );
+      })
+      .finally(() => {
+        if (pending === p) pending = null;
+      }));
+  }
   function addLane(c) {
     if (dead || lanes.includes(c)) return;
     c.binaryType = "arraybuffer";
@@ -352,15 +430,7 @@ export function transfers(channel, update, log, notify) {
     c.onbufferedamountlow = () => {
       if (!dead && outgoing) pump(outgoing);
     };
-    c.onmessage = (e) => {
-      pending = pending
-        .then(() => receive(e.data))
-        .catch((err) => {
-          console.error("Transfer error:", err);
-          stopIn();
-          notify(err?.message || "Transfer interrupted. Check disk space and retry.");
-        });
-    };
+    c.onmessage = (e) => handleIncoming(e.data);
     lanes.push(c);
     if (outgoing && outgoing.status === "Sending") pump(outgoing);
   }

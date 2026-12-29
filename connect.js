@@ -147,6 +147,7 @@ export function connect({ view, activity, notify, progress, network }) {
         },
         activity,
         notify,
+        entry.pc?.sctp?.maxMessageSize,
       );
       syncView();
     };
